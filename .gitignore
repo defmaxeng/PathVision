@@ -7,7 +7,8 @@ __pycache__/
 env/
 venv/
 ENV/
-.venv
+.venv/
+.venv_demo/
 pip-log.txt
 pip-delete-this-directory.txt
 .pytest_cache/
