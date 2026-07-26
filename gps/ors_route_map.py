@@ -2,17 +2,16 @@ import os
 import json
 import openrouteservice
 import folium
-import json
 
-# API_KEY = os.getenv("OPENROUTESERVICE_API_KEY")
-# if not API_KEY:
-#     raise RuntimeError("Set OPENROUTESERVICE_API_KEY first.")
+API_KEY = os.getenv("OPENROUTESERVICE_API_KEY")
+if not API_KEY:
+    raise RuntimeError("Set OPENROUTESERVICE_API_KEY first.")
 
 # Example: Puerta del Sol → Museo del Prado (Madrid)
 start = (-74.35230, 40.72061)   # lon, lat
 end   = (-74.39890, 40.65127)
 
-client = openrouteservice.Client(key="***REMOVED_ORS_API_KEY***")
+client = openrouteservice.Client(key=API_KEY)
 
 # Request a driving route and get GeoJSON back
 route_geojson = client.directions(

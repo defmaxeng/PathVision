@@ -1,5 +1,55 @@
 # Planning File
 
+## December 7th, 2025
+Steps for today: 
+ - understand how lanes are represented in the overhead lidar
+ - better understand the transformation from lidar to 2d, test chatgpt prompt
+ - use cv2 to overlay a lane on top of an existing lane
+ - find the angle of two lanes and that distance away from the center of the car
+
+### Lanes in lidar json?
+
+
+
+## December 6th, 2025
+continue learning to navigate through NuScenes
+ - iterate through the scenes from data - done
+ - iterate through samples from each scene - done
+ - get "CAM_FRONT" image for each sample - done
+ - get "Lidar" for each sample - donem
+ - visualize lidar and image - done
+
+
+Plan for corner-locating neural network
+input
+ - 2d image
+ - locate nearby lanes in the lidar and understand them (straight, bezier, whatever)
+ - write logic to locate angle between any two roads at an intersection
+ - find the vertex of the angle and the distance of the car to it
+
+<br />
+output
+ - returns 2d image with the pixles of the corner/other street highlighted in some color
+
+<br />
+label (the hard part)
+cv2 fill poly the two lines of the road, closed = True?
+
+
+Steps for today: 
+ - understand how lanes are represented in the overhead lidar
+ - use cv2 to overlay a lane on top of an existing lane
+ - find the angle of two lanes and that distance away from the center of the car
+ - 
+
+
+## December 5th, 2025
+Create NUScenes dataloader, but before that, must figure out how to 
+ - iterate through the scenes from data
+ - iterate through samples from each scene
+ - get "CAM_FRONT" image for each sample
+ - get "Lidar" for each sample
+ - visualize lidar and find 
 
 ## November 5th, 2025
 Want to access the comma ai dataset, and then analyze the video frame by frame, overlaying my ai predictions onto each part.
