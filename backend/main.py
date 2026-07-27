@@ -11,23 +11,31 @@ from torchvision import transforms
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from lane_detection.training.pytorch_architectures.resnet18 import ResNet18
-from lane_detection.visualization.visualize_lanes import Lane_Visual
+from lane_detection.training.pytorch_architectures.resnet18_rowcls import ResNet18RowCls
+from lane_detection.training.training_tools.bezier_loss import fit_quadratic_beziers_from_rows
+from lane_detection.training.training_tools.train import _row_y_norm
 
-# Checkpoint produced by lane_detection/training/training_tools/train.py.
+# Row-classifier checkpoint produced by run_training_rowcls.py.
 MODEL_CHECKPOINT = os.getenv(
     "LANE_MODEL_CHECKPOINT",
-    "lane_detection/trained_models/current/weights.pth",
+    "lane_detection/trained_models/rowcls/weights.pth",
 )
 # Must match the resolution used when the model was trained.
 INFER_WIDTH = int(os.getenv("LANE_INFER_WIDTH", "256"))
 INFER_HEIGHT = int(os.getenv("LANE_INFER_HEIGHT", "144"))
+NUM_LANES = 4
+NUM_ROWS = 48
 
 app = FastAPI()
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-model = ResNet18(4, 48)
+model = ResNet18RowCls(NUM_LANES, NUM_ROWS, input_hw=(INFER_HEIGHT, INFER_WIDTH))
 model_loaded = False
+
+# Normalized row-y grid (y=240..710 over 48 rows), the single source of truth
+# shared with training/preview -- used to place the decoded per-row x's before
+# fitting the post-hoc cubic Bezier.
+Y_NORM = _row_y_norm(NUM_ROWS, "cpu").numpy()
 
 if os.path.exists(MODEL_CHECKPOINT):
     ckpt = torch.load(MODEL_CHECKPOINT, map_location=device)
@@ -43,11 +51,14 @@ else:
 model.to(device)
 model.eval()
 
-# Same preprocessing used in training (lane_detection/training/training_tools/train.py)
-# and in the existing overlay script (lane_detection/visualization/path.py).
+# Same preprocessing used in training (lane_detection/training/training_tools/train.py).
+# The ImageNet Normalize MUST match training exactly -- the model was trained on
+# normalized inputs, so skipping it here would feed the served model a different
+# input distribution and degrade predictions.
 preprocess = transforms.Compose([
     transforms.ToPILImage(),
     transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
 ])
 
 
@@ -57,23 +68,37 @@ def health():
 
 
 def run_inference(frame_bgr: np.ndarray):
-    """Decode->resize->infer->postprocess. Runs in a thread so it doesn't block the event loop."""
+    """Decode->resize->infer->postprocess. Runs in a thread so it doesn't block the event loop.
+
+    Returns per-lane quadratic-Bezier control points (3 points each, in inference
+    pixel coordinates), one entry per detected lane, sorted left->right."""
     frame_bgr = cv2.resize(frame_bgr, (INFER_WIDTH, INFER_HEIGHT))
     frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
     tensor = preprocess(frame_rgb).unsqueeze(0).to(device)
 
     with torch.no_grad():
-        output = model(tensor)  # (1, 4, 48)
+        out = model(tensor)                                  # dict with "row_logits"
+        x_norm, present = model.decode(out["row_logits"])    # (1, lanes, rows)
 
-    # Lane_Visual already implements the vanishing-point + per-lane-line regression
-    # smoothing (see lane_detection/visualization/visualize_lanes.py); reuse its
-    # boundary-line output directly instead of re-deriving it here.
-    visual = Lane_Visual(output, (INFER_WIDTH, INFER_HEIGHT), frame_bgr)
-    lane_points = [
-        [[float(x), float(y)] for x, y in marker]
-        for marker in visual.markers
-    ]
-    return lane_points
+    x_norm = x_norm.squeeze(0).cpu().numpy()                 # (lanes, rows) in [0,1]
+    present = present.squeeze(0).cpu().numpy()               # (lanes, rows) bool
+
+    # Post-hoc quadratic Bezier through the decoded points (same fit as the previews).
+    # Degree 2 (3 control points) cannot inflect, so lanes render as a single-
+    # curvature "C" instead of the cubic fit's spurious "S".
+    ctrl = fit_quadratic_beziers_from_rows(x_norm, present, Y_NORM)   # (lanes, 3, 2) normalized
+
+    lane_curves = []
+    for lane_ctrl in ctrl:
+        if not np.isfinite(lane_ctrl).all():                 # <4 present rows / unfittable
+            continue
+        pts = [[float(px * INFER_WIDTH), float(py * INFER_HEIGHT)] for px, py in lane_ctrl]
+        lane_curves.append(pts)
+
+    # Sort left->right by the bottom control point x (last, near-endpoint), so the
+    # frontend's straddle-based ego-lane test is robust to model slot ordering.
+    lane_curves.sort(key=lambda c: c[-1][0])
+    return lane_curves
 
 
 @app.websocket("/ws/frame")
@@ -92,9 +117,9 @@ async def ws_frame(websocket: WebSocket):
                 if frame is None:
                     raise ValueError("failed to decode frame")
 
-                lane_points = await loop.run_in_executor(None, run_inference, frame)
+                lane_curves = await loop.run_in_executor(None, run_inference, frame)
                 await websocket.send_json({
-                    "lane_points": lane_points,
+                    "lane_curves": lane_curves,
                     "infer_width": INFER_WIDTH,
                     "infer_height": INFER_HEIGHT,
                 })

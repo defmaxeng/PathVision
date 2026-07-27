@@ -1,5 +1,6 @@
 import os
 import sys
+import random
 
 import torch
 
@@ -19,9 +20,11 @@ LABEL_FILES = [
 MERGED_LABELS_PATH = os.path.join(DATASET_ROOT, "all_labels.jsonl")
 CHECKPOINT_DIR = "lane_detection/trained_models/current"
 
-EPOCHS = 15
+EPOCHS = 50
 BATCH_SIZE = 32
 LEARNING_RATE = 1e-4
+VAL_FRACTION = 0.1  # held-out split for train-vs-val loss tracking
+SPLIT_SEED = 42
 
 
 def merge_label_files():
@@ -46,6 +49,17 @@ def main():
             "to generate the resized training images."
         )
 
+    # Split labels into train/val with a fixed seed so the split is reproducible
+    # across runs (lets us compare train-vs-val loss meaningfully).
+    with open(MERGED_LABELS_PATH, "r") as f:
+        all_lines = [line for line in f.readlines() if line.strip()]
+    rng = random.Random(SPLIT_SEED)
+    rng.shuffle(all_lines)
+    val_count = int(len(all_lines) * VAL_FRACTION)
+    val_lines = all_lines[:val_count]
+    train_lines = all_lines[val_count:]
+    print(f"[run_training] Split {len(all_lines)} labels -> {len(train_lines)} train / {len(val_lines)} val")
+
     print("[run_training] Building model...")
     model = ResNet18(4, 48)
     criterion = MaskedMSELoss()
@@ -54,13 +68,14 @@ def main():
 
     mbgd(
         model,
-        MERGED_LABELS_PATH,
+        train_lines,
         criterion,
         optimizer,
         epochs=EPOCHS,
         images_dir=RESIZED_DATASET_ROOT,
         base_dir=CHECKPOINT_DIR,
         batch_size=BATCH_SIZE,
+        val_lines=val_lines,
     )
     print("[run_training] Training complete.")
 

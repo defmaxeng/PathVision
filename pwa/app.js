@@ -104,14 +104,15 @@ function startCaptureLoop() {
 }
 
 // ---------- overlay + merge-arrow logic (display_plan.md 1.5) ----------
-function drawOverlay({ lane_points, infer_width, infer_height, exit_pending }) {
+function drawOverlay({ lane_curves, infer_width, infer_height, exit_pending }) {
   overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
-  if (!lane_points || lane_points.length === 0) return;
+  if (!lane_curves || lane_curves.length === 0) return;
 
   const scaleX = overlay.width / infer_width;
   const scaleY = overlay.height / infer_height;
-  const scaled = lane_points.map((line) =>
-    line.map(([x, y]) => [x * scaleX, y * scaleY])
+  // Each curve is 3 quadratic-Bezier control points [x,y] in inference coordinates.
+  const scaled = lane_curves.map((ctrl) =>
+    ctrl.map(([x, y]) => [x * scaleX, y * scaleY])
   );
 
   drawLaneLines(scaled);
@@ -127,22 +128,34 @@ function drawOverlay({ lane_points, infer_width, infer_height, exit_pending }) {
   }
 }
 
-function drawLaneLines(lines) {
+function drawLaneLines(curves) {
   overlayCtx.strokeStyle = "rgba(255,255,255,0.85)";
   overlayCtx.lineWidth = 3;
-  for (const pts of lines) {
-    if (pts.length < 2) continue;
+  for (const c of curves) {
+    if (c.length < 3) continue;
     overlayCtx.beginPath();
-    overlayCtx.moveTo(pts[0][0], pts[0][1]);
-    for (const [x, y] of pts.slice(1)) overlayCtx.lineTo(x, y);
+    overlayCtx.moveTo(c[0][0], c[0][1]);
+    overlayCtx.quadraticCurveTo(c[1][0], c[1][1], c[2][0], c[2][1]);
     overlayCtx.stroke();
   }
 }
 
-// x value of a line at a given fraction down its point list (points run top->bottom)
-function xAtFraction(line, fraction) {
-  const idx = Math.min(line.length - 1, Math.floor(line.length * fraction));
-  return line[idx][0];
+// Point [x,y] on a quadratic Bezier at parameter t in [0,1]. The fit is
+// y-parameterized, so t maps ~linearly to image row: t=0 is the top (far)
+// endpoint, t=1 the bottom (near) endpoint.
+function bezierPointAt(ctrl, t) {
+  const u = 1 - t;
+  const b0 = u * u;
+  const b1 = 2 * u * t;
+  const b2 = t * t;
+  const x = b0 * ctrl[0][0] + b1 * ctrl[1][0] + b2 * ctrl[2][0];
+  const y = b0 * ctrl[0][1] + b1 * ctrl[1][1] + b2 * ctrl[2][1];
+  return [x, y];
+}
+
+// x value of a curve at a given fraction from top to bottom (t == fraction).
+function xAtFraction(curve, fraction) {
+  return bezierPointAt(curve, fraction)[0];
 }
 
 // Finds the two boundary lines straddling centerX ("ego lane") near the bottom

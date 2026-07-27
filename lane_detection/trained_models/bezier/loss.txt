@@ -1,0 +1,15 @@
+Epoch [1/30], Train CE: 0.8267, Train bezier: 0.3125, Val CE: 1.2013, Val RMS: 14.2px, Val bezier: 0.2415
+Epoch [2/30], Train CE: 0.8005, Train bezier: 0.1851, Val CE: 1.2290, Val RMS: 15.1px, Val bezier: 0.1393
+Epoch [3/30], Train CE: 0.7781, Train bezier: 0.1025, Val CE: 1.2036, Val RMS: 13.3px, Val bezier: 0.0812
+Epoch [4/30], Train CE: 0.7578, Train bezier: 0.0626, Val CE: 1.2237, Val RMS: 14.6px, Val bezier: 0.0626
+Epoch [5/30], Train CE: 0.7419, Train bezier: 0.0484, Val CE: 1.2270, Val RMS: 14.4px, Val bezier: 0.0561
+Epoch [6/30], Train CE: 0.7131, Train bezier: 0.0426, Val CE: 1.2000, Val RMS: 14.1px, Val bezier: 0.0535
+Epoch [7/30], Train CE: 0.6925, Train bezier: 0.0401, Val CE: 1.2145, Val RMS: 14.2px, Val bezier: 0.0527
+Epoch [8/30], Train CE: 0.6735, Train bezier: 0.0388, Val CE: 1.2501, Val RMS: 14.7px, Val bezier: 0.0518
+Epoch [9/30], Train CE: 0.6590, Train bezier: 0.0374, Val CE: 1.2326, Val RMS: 14.3px, Val bezier: 0.0501
+Epoch [10/30], Train CE: 0.6420, Train bezier: 0.0359, Val CE: 1.2465, Val RMS: 14.5px, Val bezier: 0.0496
+Epoch [11/30], Train CE: 0.6257, Train bezier: 0.0353, Val CE: 1.2744, Val RMS: 15.8px, Val bezier: 0.0510
+Epoch [12/30], Train CE: 0.6081, Train bezier: 0.0345, Val CE: 1.2577, Val RMS: 15.1px, Val bezier: 0.0490
+Epoch [13/30], Train CE: 0.5925, Train bezier: 0.0337, Val CE: 1.2612, Val RMS: 15.0px, Val bezier: 0.0484
+Epoch [14/30], Train CE: 0.5813, Train bezier: 0.0329, Val CE: 1.2817, Val RMS: 15.2px, Val bezier: 0.0479
+Epoch [15/30], Train CE: 0.5686, Train bezier: 0.0324, Val CE: 1.2700, Val RMS: 14.9px, Val bezier: 0.0474
