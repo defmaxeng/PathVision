@@ -18,7 +18,7 @@ from lane_detection.training.training_tools.train import _row_y_norm
 # Row-classifier checkpoint produced by run_training_rowcls.py.
 MODEL_CHECKPOINT = os.getenv(
     "LANE_MODEL_CHECKPOINT",
-    "lane_detection/trained_models/rowcls/weights.pth",
+    "lane_detection/trained_models/rowcls_robust/weights_last.pth",
 )
 # Must match the resolution used when the model was trained.
 INFER_WIDTH = int(os.getenv("LANE_INFER_WIDTH", "256"))
@@ -70,8 +70,12 @@ def health():
 def run_inference(frame_bgr: np.ndarray):
     """Decode->resize->infer->postprocess. Runs in a thread so it doesn't block the event loop.
 
-    Returns per-lane quadratic-Bezier control points (3 points each, in inference
-    pixel coordinates), one entry per detected lane, sorted left->right."""
+    Returns (lane_curves, lane_points), both in inference pixel coordinates:
+      - lane_curves: per-lane quadratic-Bezier control points (3 points each),
+        sorted left->right -- the smoothed product overlay.
+      - lane_points: per-lane raw decoded per-row points ([x,y] for each present
+        row), the model's direct output before the Bezier fit. The PWA can toggle
+        to these to inspect lanes whose fitted curve looks off."""
     frame_bgr = cv2.resize(frame_bgr, (INFER_WIDTH, INFER_HEIGHT))
     frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
     tensor = preprocess(frame_rgb).unsqueeze(0).to(device)
@@ -82,6 +86,19 @@ def run_inference(frame_bgr: np.ndarray):
 
     x_norm = x_norm.squeeze(0).cpu().numpy()                 # (lanes, rows) in [0,1]
     present = present.squeeze(0).cpu().numpy()               # (lanes, rows) bool
+
+    # Raw decoded points: x per present row placed on the fixed Y_NORM grid. This
+    # is exactly what the model emits (no fit), so a "funky" Bezier can be compared
+    # against the underlying dots. Kept in slot order (rendering only).
+    lane_points = []
+    for lane_idx in range(x_norm.shape[0]):
+        pts = [
+            [float(x_norm[lane_idx, r] * INFER_WIDTH), float(Y_NORM[r] * INFER_HEIGHT)]
+            for r in range(x_norm.shape[1])
+            if present[lane_idx, r]
+        ]
+        if pts:
+            lane_points.append(pts)
 
     # Post-hoc quadratic Bezier through the decoded points (same fit as the previews).
     # Degree 2 (3 control points) cannot inflect, so lanes render as a single-
@@ -98,7 +115,7 @@ def run_inference(frame_bgr: np.ndarray):
     # Sort left->right by the bottom control point x (last, near-endpoint), so the
     # frontend's straddle-based ego-lane test is robust to model slot ordering.
     lane_curves.sort(key=lambda c: c[-1][0])
-    return lane_curves
+    return lane_curves, lane_points
 
 
 @app.websocket("/ws/frame")
@@ -117,9 +134,10 @@ async def ws_frame(websocket: WebSocket):
                 if frame is None:
                     raise ValueError("failed to decode frame")
 
-                lane_curves = await loop.run_in_executor(None, run_inference, frame)
+                lane_curves, lane_points = await loop.run_in_executor(None, run_inference, frame)
                 await websocket.send_json({
                     "lane_curves": lane_curves,
+                    "lane_points": lane_points,
                     "infer_width": INFER_WIDTH,
                     "infer_height": INFER_HEIGHT,
                 })

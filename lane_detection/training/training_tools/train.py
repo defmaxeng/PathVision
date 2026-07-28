@@ -373,35 +373,52 @@ def _evaluate_rowcls(model, val_lines, preprocess, width_scale, images_dir,
 
 
 def _sample_homography(w, h, strength=1.0):
-    """Random homography simulating a *moderate* virtual camera rotation
-    (pan/tilt/roll). Built RandomPerspective-style -- jitter the four image corners
-    and solve for the perspective transform -- composed with a small in-plane
-    rotation (roll). `strength` in [0,1] scales the magnitude; defaults are kept
-    moderate so simulated tilt stays within what the fixed row grid can represent.
-    Returns the 3x3 forward transform (src->dst), usable by both cv2.warpPerspective
-    (image) and cv2.perspectiveTransform (label points)."""
-    jx = 0.12 * strength * w
-    jy = 0.12 * strength * h
+    """Random homography modeling how a highway scene lands in the phone frame when
+    the camera isn't aimed dead-center on the vanishing point: dominated by a 2D
+    *translation + scale* (the whole scene slides/zooms within the frame), plus a
+    small roll (phone not held level) and a mild keystone (phone not perfectly
+    parallel to the screen). This is deliberately the pan/zoom case, NOT a large
+    camera rotation that would re-project the road's own perspective.
+
+    `strength` in [0,1] scales the magnitude. Returns the 3x3 forward transform
+    (src->dst), usable by both cv2.warpPerspective (image) and
+    cv2.perspectiveTransform (label points)."""
+    # Translation: shift the whole scene within the frame. Ranges are capped at
+    # ~35%/30% -- past that the BORDER_REPLICATE fill (see _geometric_augment_pair)
+    # smears the edge pixels across most of the frame, an artifact that never
+    # appears in reality; a bigger pan wants a non-road border fill instead.
+    tx = random.uniform(-0.35, 0.35) * strength * w
+    ty = random.uniform(-0.30, 0.30) * strength * h
+    # Scale (zoom in/out) about the frame center; biased toward zoom-OUT so the
+    # scene can occupy less of the frame (phone held back from the screen).
+    s = 1.0 + random.uniform(-0.35, 0.30) * strength     # 0.65 .. 1.30
+    # Roll: small in-plane rotation.
+    angle = random.uniform(-6.0, 6.0) * strength
+    cx, cy = w / 2.0, h / 2.0
+    R = cv2.getRotationMatrix2D((cx, cy), angle, s)          # scale+rotation, (2,3)
+    H_sim = np.vstack([R, [0.0, 0.0, 1.0]])
+    H_sim[0, 2] += tx
+    H_sim[1, 2] += ty
+    # Mild keystone: small independent corner jitter (phone not parallel to screen).
+    jk = 0.03 * strength
     src = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
-    dst = src + np.float32([[random.uniform(-jx, jx), random.uniform(-jy, jy)]
+    dst = src + np.float32([[random.uniform(-jk, jk) * w, random.uniform(-jk, jk) * h]
                             for _ in range(4)])
-    H_persp = cv2.getPerspectiveTransform(src, dst)
-    angle = random.uniform(-8.0, 8.0) * strength           # roll, degrees
-    R = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, 1.0)   # (2,3)
-    H_rot = np.vstack([R, [0.0, 0.0, 1.0]])
-    return (H_persp @ H_rot).astype(np.float32)
+    H_key = cv2.getPerspectiveTransform(src, dst)
+    return (H_key @ H_sim).astype(np.float32)
 
 
 def _geometric_augment_pair(img_rgb, lanes, out_rows, strength=1.0):
-    """Simulate a moderately re-aimed camera (pan/tilt/roll) by warping the image
-    with a random homography and re-projecting the lane labels onto the SAME fixed
-    h_samples row grid the model predicts on.
+    """Simulate the highway scene landing off-center in the frame (2D pan + zoom,
+    small roll/keystone -- see _sample_homography) by warping the image and
+    re-projecting the lane labels onto the SAME fixed h_samples row grid the model
+    predicts on.
 
     This is what teaches the model not to assume the vanishing point sits dead
-    center: after the warp the VP moves off-center, but the labels stay on the
-    fixed rows so the row-classifier contract is preserved. Moderate strength only
-    -- a strong pitch-up can push lanes above the top row (y~=48px in 256x144)
-    where the fixed grid can't represent them; those rows simply become 'absent'.
+    center: after the warp the scene (and its VP) slides/zooms within the frame,
+    but the labels stay on the fixed rows so the row-classifier contract is
+    preserved. Lanes that pan/zoom off the frame -- or above the fixed grid's top
+    row (y~=48px in 256x144) -- simply become 'absent' on the rows they leave.
     """
     h, w = img_rgb.shape[:2]
     H = _sample_homography(w, h, strength)
