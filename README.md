@@ -5,8 +5,8 @@
 ![Lane detection inference demo](inference_demo_exit.gif)
 
 ## Description
+PathVision is a full-stack augmented-reality driving assistant that runs in the browser as an installable PWA. It streams your phone's camera to a real-time lane-detection model (a ResNet-18 network trained on TuSimple) and overlays a guidance path directly onto the road ahead — a trail you simply drive along. Using GPS routing, it bends that path toward your upcoming exit, so picking the right lane on a multi-exit highway stops being a guessing game
 
-[description]
 
 PathVision runs a ResNet-18 row-classification model that predicts lane positions frame-by-frame, fits smooth quadratic Bézier curves through them, and streams the result over a WebSocket to a mobile PWA. With an optional [OpenRouteService](https://openrouteservice.org/) key it also looks up your route's highway exits and guides you toward the correct off-ramp.
 
