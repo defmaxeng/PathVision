@@ -1,13 +1,20 @@
 import os
 import sys
 import asyncio
+from typing import List, Union
 
 import cv2
 import numpy as np
 import torch
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from torchvision import transforms
+
+try:
+    import openrouteservice
+except ImportError:  # routing is optional; the manual override works without it
+    openrouteservice = None
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -62,9 +69,115 @@ preprocess = transforms.Compose([
 ])
 
 
+# OpenRouteService client for the one-shot route lookup (POST /route). The API key
+# stays server-side (never shipped to the PWA); if it's unset, /route returns a
+# clean error and the client's manual exit-override still works.
+ORS_API_KEY = os.getenv("OPENROUTESERVICE_API_KEY")
+ors_client = None
+if openrouteservice is not None and ORS_API_KEY:
+    ors_client = openrouteservice.Client(key=ORS_API_KEY)
+    print("[startup] OpenRouteService client ready")
+else:
+    print(
+        "[startup] NOTE: routing disabled (openrouteservice missing or "
+        "OPENROUTESERVICE_API_KEY unset) -- /route will error; manual override still works."
+    )
+
+# ORS step "type" codes that correspond to peeling off to the right (highway exits
+# are typically keep-right / slight-right onto a ramp). See ORS docs; also matched
+# textually against "ramp"/"exit" for robustness.
+RIGHT_MANEUVER_TYPES = {5, 13}   # 5 = slight right, 13 = keep right
+RIGHTISH_MANEUVER_TYPES = {1, 3, 5, 13}  # + right, sharp right (fallback pool)
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "model_loaded": model_loaded, "device": str(device)}
+    return {"status": "ok", "model_loaded": model_loaded, "device": str(device),
+            "routing": ors_client is not None}
+
+
+class RouteRequest(BaseModel):
+    start: Union[str, List[float]]           # address string, or [lon, lat] from GPS
+    destination: Union[str, List[float]]     # address string, or [lon, lat]
+
+
+def _resolve_coords(x):
+    """Return [lon, lat] for x that is either already coords or an address string
+    to geocode. Returns None if a string can't be geocoded."""
+    if not isinstance(x, str):
+        return x
+    geo = ors_client.pelias_search(text=x)
+    features = geo.get("features") or []
+    return features[0]["geometry"]["coordinates"] if features else None
+
+
+def _extract_exits(route_geojson):
+    """Pull exit-maneuver waypoints from an ORS driving-car geojson response.
+
+    Returns a list of {lat, lon, distance_m, name, instruction, exit_number} where
+    distance_m is cumulative from the route start to that maneuver. name/
+    instruction/exit_number let the client tell the driver *which* exit (exit_number
+    is only present on some off-ramp/roundabout steps -- carried through when ORS
+    provides it). A step counts as an exit if it's a keep-right/slight-right
+    maneuver or its text mentions a ramp/exit; if none match we fall back to all
+    right-ish maneuvers so the client still has something to approach."""
+    feat = route_geojson["features"][0]
+    coords = feat["geometry"]["coordinates"]        # [[lon,lat], ...]
+    exits, fallback = [], []
+    cumulative = 0.0
+    for seg in feat["properties"]["segments"]:
+        for st in seg["steps"]:
+            start_cum = cumulative
+            cumulative += st.get("distance", 0.0)
+            wp = st.get("way_points", [0])[0]
+            lon, lat = coords[wp][0], coords[wp][1]
+            entry = {
+                "lat": lat, "lon": lon, "distance_m": start_cum,
+                "name": st.get("name") or "",
+                "instruction": st.get("instruction") or "",
+                "exit_number": st.get("exit_number"),
+            }
+            text = (entry["instruction"] + " " + entry["name"]).lower()
+            stype = st.get("type")
+            if stype in RIGHT_MANEUVER_TYPES or "ramp" in text or "exit" in text:
+                exits.append(entry)
+            elif stype in RIGHTISH_MANEUVER_TYPES:
+                fallback.append(entry)
+    return exits or fallback
+
+
+@app.post("/route")
+def route(req: RouteRequest):
+    """One-shot route lookup. Geocodes start/destination when given as address
+    strings (so the client works without live GPS), asks ORS for a driving route,
+    and returns the exits + polyline. Errors are returned as JSON, never a 500."""
+    if ors_client is None:
+        return {"error": "routing not configured (OPENROUTESERVICE_API_KEY unset)"}
+    try:
+        start = _resolve_coords(req.start)
+        if start is None:
+            return {"error": f"could not geocode start: {req.start!r}"}
+        dest = _resolve_coords(req.destination)
+        if dest is None:
+            return {"error": f"could not geocode destination: {req.destination!r}"}
+        route_geojson = ors_client.directions(
+            coordinates=[start, dest],
+            profile="driving-car",
+            format="geojson",
+            instructions=True,
+        )
+        feat = route_geojson["features"][0]
+        return {
+            "exits": _extract_exits(route_geojson),
+            "destination": dest,
+            # Full polyline ([[lon,lat],...]) so the client can measure route
+            # progress and drive the offline GPS simulator along the real route.
+            "geometry": feat["geometry"]["coordinates"],
+            "total_distance_m": feat["properties"]["summary"]["distance"],
+        }
+    except Exception as e:
+        print(f"[route] failed: {e}")
+        return {"error": f"routing failed: {e}"}
 
 
 def run_inference(frame_bgr: np.ndarray):

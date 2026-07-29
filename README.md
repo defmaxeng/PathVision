@@ -1,5 +1,5 @@
 
-
+![Lane detection inference demo](inference_demo_exit.gif)
 
 ## Python library setup
 pip install -r requirements.txt

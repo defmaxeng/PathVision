@@ -49,6 +49,19 @@
       top: calc(env(safe-area-inset-top, 12px) + 12px);
       right: 12px;
       z-index: 2;
+    }
+    #controls {
+      position: absolute;
+      top: calc(env(safe-area-inset-top, 12px) + 12px);
+      left: 12px;
+      z-index: 2;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      max-width: 62vw;
+    }
+    button.pill, #dest-input {
       padding: 10px 14px;
       border: none;
       border-radius: 999px;
@@ -59,9 +72,45 @@
       backdrop-filter: blur(6px);
       box-shadow: 0 2px 8px rgba(0,0,0,0.4);
     }
-    #toggle-render:active {
-      background: rgba(40, 44, 60, 0.9);
+    button.pill:active { background: rgba(40, 44, 60, 0.9); }
+    #dest-input {
+      min-width: 0;
+      flex: 1 1 140px;
+      font-weight: 400;
     }
+    #dest-input::placeholder { color: #99a; }
+    #exit-override.active, #sim-btn.active {
+      background: rgba(80, 220, 120, 0.85);
+      color: #0b1a10;
+    }
+    #exit-banner {
+      position: absolute;
+      top: calc(env(safe-area-inset-top, 12px) + 60px);
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 2;
+      display: none;
+      padding: 10px 18px;
+      border-radius: 12px;
+      background: rgba(20, 22, 32, 0.78);
+      color: #eee;
+      font: 700 18px/1.1 -apple-system, system-ui, sans-serif;
+      text-align: center;
+      white-space: nowrap;
+      -webkit-backdrop-filter: blur(6px);
+      backdrop-filter: blur(6px);
+      box-shadow: 0 2px 10px rgba(0,0,0,0.5);
+    }
+    #exit-banner::before {
+      content: "EXIT  ";
+      color: #50dc78;
+      font-weight: 800;
+    }
+    #exit-banner.pending {
+      background: rgba(80, 220, 120, 0.92);
+      color: #0b1a10;
+    }
+    #exit-banner.pending::before { color: #0b1a10; }
   </style>
 </head>
 <body>
@@ -69,7 +118,15 @@
     <video id="video" autoplay playsinline muted></video>
     <canvas id="overlay"></canvas>
     <canvas id="capture"></canvas>
-    <button id="toggle-render" type="button">Curves</button>
+    <button id="toggle-render" class="pill" type="button">Curves</button>
+    <div id="controls">
+      <input id="start-input" type="text" placeholder="start (blank = my GPS)" autocomplete="off" />
+      <input id="dest-input" type="text" placeholder="destination address" autocomplete="off" />
+      <button id="route-btn" class="pill" type="button">Route</button>
+      <button id="sim-btn" class="pill" type="button">Simulate</button>
+      <button id="exit-override" class="pill" type="button">Force Exit</button>
+    </div>
+    <div id="exit-banner"></div>
     <div id="status">starting…</div>
   </div>
   <script src="app.js"></script>
