@@ -20,12 +20,37 @@ PathVision runs a ResNet-18 row-classification model that predicts lane position
 
 ## Architecture
 
-```
-Phone camera (PWA)  ──frames──▶  FastAPI  /ws/frame  ──▶  ResNet-18 row classifier
-       ▲                                                          │
-       └──────  lane Bézier curves + raw points (JSON)  ◀─────────┘
+```mermaid
+flowchart LR
+    subgraph Phone["Phone — installable PWA (pwa/)"]
+        CAM["Rear camera<br/>getUserMedia"]
+        CAP["Capture loop<br/>~4 fps, 256x144 JPEG"]
+        GPS["GPS watchPosition"]
+        DEST["Destination input"]
+        EXIT["Exit logic<br/>distance to next exit<br/>exit_pending within 0.2 mi"]
+        OVL["Canvas overlay<br/>EMA smoothing, ego-lane,<br/>inverse-perspective chevron trail"]
+    end
 
-Route lookup:  PWA  ──▶  POST /route  ──▶  OpenRouteService  ──▶  exits + polyline
+    subgraph Backend["FastAPI backend (backend/main.py)"]
+        WS["WebSocket /ws/frame"]
+        PRE["Preprocess<br/>resize + ImageNet norm"]
+        NET["ResNet-18 row classifier<br/>ResNet18RowCls (PyTorch)<br/>per-row x + presence"]
+        BEZ["Fit quadratic Béziers"]
+        ROUTE["POST /route"]
+    end
+
+    subgraph Offline["Offline (lane_detection/)"]
+        TRAIN["Training on TuSimple<br/>+ homography augmentation"]
+    end
+
+    ORS["OpenRouteService<br/>geocode + directions"]
+
+    CAM --> CAP -->|JPEG frame| WS --> PRE --> NET --> BEZ
+    BEZ -->|"JSON: lane_curves + lane_points"| OVL
+    GPS --> EXIT -->|exit_pending| OVL
+    DEST -->|"start + destination"| ROUTE --> ORS
+    ORS -->|"exits + route polyline"| EXIT
+    TRAIN -.->|"weights.pth (rowcls_robust)"| NET
 ```
 
 - `backend/main.py` — FastAPI app: serves the PWA, runs inference over `/ws/frame`, and exposes `/route` and `/health`.
