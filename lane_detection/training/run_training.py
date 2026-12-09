@@ -9,9 +9,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from lane_detection.training.pytorch_architectures.resnet18 import ResNet18
 from lane_detection.training.training_tools.maskedMSELoss import MaskedMSELoss
 from lane_detection.training.training_tools.train import mbgd
-from lane_detection.training.preprocess_resize import RESIZED_DATASET_ROOT
+from lane_detection.training.preprocess_resize import RESIZED_DATASET_ROOT, RAW_DATASET_ROOT
 
-DATASET_ROOT = "datasets/tusimple/TUSimple/train_set"
+DATASET_ROOT = RAW_DATASET_ROOT
 LABEL_FILES = [
     "label_data_0313.json",
     "label_data_0531.json",

@@ -22,7 +22,6 @@ import random
 import argparse
 
 import cv2
-import numpy as np
 import torch
 from torchvision import transforms
 
@@ -39,9 +38,8 @@ from lane_detection.training.training_tools.train import (
     IMAGENET_MEAN,
     IMAGENET_STD,
 )
-from lane_detection.training.preprocess_resize import RESIZED_DATASET_ROOT
+from lane_detection.training.preprocess_resize import RESIZED_DATASET_ROOT, MERGED_LABELS_PATH
 
-MERGED_LABELS_PATH = "datasets/tusimple/TUSimple/train_set/all_labels.jsonl"
 GRIDING = 100
 
 

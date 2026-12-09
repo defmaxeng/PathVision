@@ -35,13 +35,11 @@ from lane_detection.training.training_tools.train import (
     IMAGENET_STD,
 )
 from lane_detection.training.training_tools.bezier_loss import (
-    fit_beziers_from_rows,
     fit_quadratic_beziers_from_rows,
 )
-from lane_detection.training.preprocess_resize import RESIZED_DATASET_ROOT
+from lane_detection.training.preprocess_resize import RESIZED_DATASET_ROOT, MERGED_LABELS_PATH
 from lane_detection.visualization.visualize_lanes import Lane_Visual
 
-MERGED_LABELS_PATH = "datasets/tusimple/TUSimple/train_set/all_labels.jsonl"
 DEFAULT_CHECKPOINT = "lane_detection/trained_models/current/weights.pth"
 DEFAULT_OUT = os.path.join(
     os.environ.get("TEMP", "/tmp"),

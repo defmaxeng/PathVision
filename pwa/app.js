@@ -1,5 +1,5 @@
 // ---------- config ----------
-const CAPTURE_INTERVAL_MS = 250; // ~4fps, per display_plan.md 1.4
+const CAPTURE_INTERVAL_MS = 250; // ~4 fps: plenty for lane geometry, light on the uplink
 // Must match the backend's LANE_INFER_WIDTH/HEIGHT (backend/main.py, default
 // 256x144) and the resolution train.py trains at -- capturing at this size
 // directly avoids sending bytes the backend just downsamples away.
@@ -15,24 +15,32 @@ const HYSTERESIS_FRAMES = 5; // consecutive frames before flipping has_right_lan
 const SMOOTH_ALPHA = 0.5;
 const SMOOTH_MATCH_PX = 25; // max bottom-x gap (inference px) to treat as the same lane
 
-// Forward-guidance chevron trail (Forza-style), placed by INVERSE PERSPECTIVE so
-// the carets look painted flat on the road. On a flat ground plane the image row
-// of a point at forward world-depth Z is y = y_horizon + C/Z, so we lay chevrons
-// at *equal world-depth* steps and project them back: size taper, vertical
-// compression, and increasing density toward the horizon all fall out for free.
-// See why-architecture.md ("Ground-plane chevron trail").
-const CHEVRON_WORLD_STEP = 1.0; // world-depth gap between chevrons; larger => more spaced out
-const CHEVRON_MAX = 14; // safety cap on how many carets we draw
-const CHEVRON_HALF_NEAR_FRAC = 0.08; // nearest caret half-span as a fraction of overlay width; far ones shrink as 1/Z
-const CHEVRON_DEPTH_WORLD = 0.6; // apex sits this much farther in depth than its arms (caret "length")
-const CHEVRON_ALPHA_MIN = 0.06; // floor only so the faintest caret still renders a pixel
-const HORIZON_FALLBACK_FRAC = 0.12; // if the VP estimate fails, horizon = detection-top - this*H
-const CHEVRON_COLOR = "64,214,245"; // cyan, matches the reference design
-// Merge trail: the same chevrons, but the centerline slides from the ego lane
-// (near/bottom) to the right-neighbor lane (far/up). t=1 is near, t=0 is far, so
-// the blend runs 0 at/above MERGE_T_START down to 1 at/below MERGE_T_END.
-const MERGE_T_START = 0.85; // start easing toward the right lane just above the car
-const MERGE_T_END = 0.35; // fully in the right lane by here and beyond
+// Guidance trail: Forza-style chevrons "painted" on the road. Each chevron is
+// defined on the ground plane (metres) and projected into the image with a
+// flat-road camera model recovered from the ego lane -- see
+// lane_detection/visualization/guidance_overlay.py, the Python twin of this code
+// (same constants, same geometry, unit-tested). The trail scrolls toward the
+// camera at the vehicle's speed, so it moves with the road, not over it.
+const LANE_WIDTH_M = 3.7;
+const HFOV_DEG = 48; // assumed horizontal field of view of the phone camera
+const CHEVRON_WIDTH_M = 1.8;
+const CHEVRON_LENGTH_M = 1.5;
+const CHEVRON_THICK_M = 0.9;
+const CHEVRON_STRIDE_M = 3.8;
+const NEAR_FADE_M = 3.5; // trail fades in over this distance past the bottom edge
+const TRAIL_FAR_M = 55.0;
+const FADE_FAR_START_M = 28.0;
+// Lane change: the path's lateral offset eases from the ego-lane centre (0) to
+// the next lane's centre (1) between these distances ahead -- it crosses one
+// lane marker and only when an exit is pending and a lane exists to the right.
+const MERGE_START_M = 6.0;
+const MERGE_END_M = 32.0;
+const MERGE_SWING_PER_S = 1.6; // how fast the merge swings in/out (fraction per second)
+const COLOR_CRUISE = [64, 214, 245]; // cyan
+const COLOR_EXIT = [80, 220, 120]; // matches the exit banner green
+const FILL_ALPHA = 0.88;
+const DEFAULT_SPEED_MPS = 20; // scroll speed when GPS reports no speed
+const HORIZON_EMA = 0.7;
 
 // ---------- elements ----------
 const video = document.getElementById("video");
@@ -47,6 +55,11 @@ let latestPosition = null; // most recent GPS fix; exit-detection reads the fix 
 let hasRightLaneHistory = [];
 let hasRightLaneStable = false;
 let prevSmoothed = null; // last frame's smoothed curves (inference coords), for the EMA
+let horizonEma = null; // smoothed horizon row (overlay px)
+let scene = null; // latest geometry to draw: {scaled, points, laneIndices}
+let odometerM = 0; // distance travelled, drives the chevron scroll
+let mergeAmount = 0; // 0 = stay in lane, 1 = full lane change (eased)
+let speedMps = null; // latest GPS speed, if the device reports one
 
 // Lane render mode: "curves" = fitted quadratic Beziers (product view), "dots" =
 // the model's raw decoded per-row points (diagnostic: shows what the Bezier was
@@ -58,11 +71,10 @@ if (toggleBtn) {
     renderMode = renderMode === "curves" ? "dots" : "curves";
     toggleBtn.textContent = renderMode === "curves" ? "Curves" : "Dots";
     prevSmoothed = null; // don't blend across a mode switch
-    if (lastData) drawOverlay(lastData);
   });
 }
 
-// ---------- exit / merge guidance (display_plan.md 1.2) ----------
+// ---------- exit / merge guidance ----------
 // The route (from /route) gives the exit maneuvers with their names + cumulative
 // distance. Each GPS fix is turned into "distance travelled along the route", so
 // we know the NEXT exit ahead and how far it is. Two thresholds: ANNOUNCE_M shows
@@ -169,8 +181,9 @@ function updateExitBanner(exit, remainingM) {
 
 // Single entry point for a GPS fix (real watchPosition OR the simulator): find the
 // next exit ahead on the route, announce it, and flip the merge flag at 0.2 mi.
-function onPosition({ latitude, longitude }) {
+function onPosition({ latitude, longitude, speed }) {
   latestPosition = { latitude, longitude };
+  if (typeof speed === "number" && Number.isFinite(speed)) speedMps = speed;
   if (!exitWaypoints.length || !routeGeometry.length) return;
   const s = routeProgressMeters(latitude, longitude);
   if (s === null) return;
@@ -262,7 +275,7 @@ function startSimulation() {
     s += stepM;
     if (s >= total) { stopSimulation(); setStatus("sim complete"); return; }
     const p = interpolateRoute(s);
-    if (p) onPosition({ latitude: p[1], longitude: p[0] });
+    if (p) onPosition({ latitude: p[1], longitude: p[0], speed: SIM_SPEED_MPS });
   }, stepMs);
 }
 
@@ -277,7 +290,6 @@ if (exitOverrideBtn) {
     manualExitOverride = !manualExitOverride;
     exitOverrideBtn.textContent = manualExitOverride ? "Exit ON" : "Force Exit";
     exitOverrideBtn.classList.toggle("active", manualExitOverride);
-    if (lastData) drawOverlay(lastData); // reflect the change on the current frame
   });
 }
 if (simBtn) simBtn.addEventListener("click", startSimulation);
@@ -366,16 +378,21 @@ function startCaptureLoop() {
   }, CAPTURE_INTERVAL_MS);
 }
 
-// ---------- overlay + merge-arrow logic (display_plan.md 1.5) ----------
+// ---------- overlay ----------
+// drawOverlay() runs once per inference result (~4 fps): it smooths the lanes and
+// works out the ego lane. renderLoop() runs every display frame (60 fps): it
+// draws that geometry and advances the chevron scroll, so the trail glides
+// smoothly even though detections arrive in steps.
 function drawOverlay(data) {
   lastData = data; // remembered so the toggle button can repaint the current frame
   const { lane_curves, lane_points, infer_width, infer_height } = data;
-  overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
 
   const hasCurves = lane_curves && lane_curves.length > 0;
   const hasPoints = lane_points && lane_points.length > 0;
   if (!hasCurves && !hasPoints) {
     prevSmoothed = null; // drop stale state so a re-detected lane doesn't lurch from an old position
+    horizonEma = null;
+    scene = null;
     return;
   }
 
@@ -392,31 +409,49 @@ function drawOverlay(data) {
   } else {
     prevSmoothed = null;
   }
+  const points = hasPoints
+    ? lane_points.map((lane) => lane.map(([x, y]) => [x * scaleX, y * scaleY]))
+    : null;
 
-  if (renderMode === "dots") {
-    if (hasPoints) {
-      const scaledPts = lane_points.map((lane) => lane.map(([x, y]) => [x * scaleX, y * scaleY]));
-      drawLaneDots(scaledPts);
+  let laneIndices = null;
+  if (scaled) {
+    laneIndices = findEgoLane(scaled, overlay.width / 2);
+    updateHasRightLaneHysteresis(laneIndices !== null && laneIndices.rightNeighborIdx !== null);
+  }
+  scene = { scaled, points, laneIndices };
+}
+
+let lastFrameTs = null;
+function renderLoop(ts) {
+  const dt = lastFrameTs === null ? 0 : Math.min(0.1, (ts - lastFrameTs) / 1000);
+  lastFrameTs = ts;
+  odometerM += (speedMps ?? DEFAULT_SPEED_MPS) * dt;
+  const wantMerge = isExitPending() && hasRightLaneStable ? 1 : 0;
+  const step = MERGE_SWING_PER_S * dt;
+  mergeAmount += Math.max(-step, Math.min(step, wantMerge - mergeAmount));
+
+  overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+  if (scene) {
+    const { scaled, points, laneIndices } = scene;
+    if (renderMode === "dots") {
+      if (points) drawLaneDots(points);
+    } else if (scaled && laneIndices) {
+      // Curves mode shows only the boundaries the guidance uses (ego lane +
+      // right neighbour); dots mode is the unfiltered diagnostic view.
+      const { egoLeftIdx, egoRightIdx, rightNeighborIdx } = laneIndices;
+      const used = [egoLeftIdx, egoRightIdx, rightNeighborIdx].filter((i) => i !== null);
+      drawLaneLines(used.map((i) => scaled[i]));
     }
-  } else if (scaled) {
-    drawLaneLines(scaled);
+    if (scaled && laneIndices) {
+      const nb = laneIndices.rightNeighborIdx;
+      drawGuidanceTrail(
+        scaled[laneIndices.egoLeftIdx],
+        scaled[laneIndices.egoRightIdx],
+        nb !== null ? scaled[nb] : null
+      );
+    }
   }
-
-  if (!scaled) return; // no curve geometry -> no ego lane / arrow
-
-  const centerX = overlay.width / 2;
-  const laneIndices = findEgoLane(scaled, centerX);
-  updateHasRightLaneHysteresis(laneIndices !== null && laneIndices.rightNeighborIdx !== null);
-
-  if (isExitPending() && hasRightLaneStable && laneIndices) {
-    drawMergeArrow(
-      scaled[laneIndices.egoLeftIdx],
-      scaled[laneIndices.egoRightIdx],
-      scaled[laneIndices.rightNeighborIdx]
-    );
-  } else if (laneIndices) {
-    drawForwardArrow(scaled[laneIndices.egoLeftIdx], scaled[laneIndices.egoRightIdx]);
-  }
+  requestAnimationFrame(renderLoop);
 }
 
 // Raw per-row model points (diagnostic view). Each lane is a list of [x,y] in
@@ -464,8 +499,8 @@ function smoothCurves(curves) {
 }
 
 function drawLaneLines(curves) {
-  overlayCtx.strokeStyle = "rgba(255,255,255,0.85)";
-  overlayCtx.lineWidth = 3;
+  overlayCtx.strokeStyle = "rgba(255,255,255,0.5)";
+  overlayCtx.lineWidth = 2;
   for (const c of curves) {
     if (c.length < 3) continue;
     overlayCtx.beginPath();
@@ -521,17 +556,34 @@ function updateHasRightLaneHysteresis(rawValue) {
   }
 }
 
-function laneCenterAt(leftLine, rightLine, fraction) {
-  return (xAtFraction(leftLine, fraction) + xAtFraction(rightLine, fraction)) / 2;
-}
-
-// [x,y] midpoint between the two ego boundaries at Bezier parameter t -- the
-// point the chevron trail sits on. Uses the full (x,y) of each curve so the
-// trail follows road curvature and correct vertical placement, not just x.
-function laneCenterPointAt(leftLine, rightLine, t) {
-  const a = bezierPointAt(leftLine, t);
-  const b = bezierPointAt(rightLine, t);
-  return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+// ---------- ground-plane guidance trail ----------
+// A lane boundary as a function x(y), sampled from its Bezier (sorted by y).
+function makeLaneCurve(ctrl) {
+  const n = 64;
+  const pts = [];
+  for (let i = 0; i < n; i++) pts.push(bezierPointAt(ctrl, i / (n - 1)));
+  pts.sort((p, q) => p[1] - q[1]);
+  const ys = pts.map((p) => p[1]);
+  const xs = pts.map((p) => p[0]);
+  const k = Math.max(4, Math.floor(n / 12));
+  const loSlope = (xs[k] - xs[0]) / Math.max(ys[k] - ys[0], 1e-6);
+  const hiSlope = (xs[n - 1] - xs[n - 1 - k]) / Math.max(ys[n - 1] - ys[n - 1 - k], 1e-6);
+  return {
+    yTop: ys[0],
+    yBottom: ys[n - 1],
+    xAt(y) {
+      if (y <= ys[0]) return xs[0] + (y - ys[0]) * loSlope;
+      if (y >= ys[n - 1]) return xs[n - 1] + (y - ys[n - 1]) * hiSlope;
+      let lo = 0;
+      let hi = n - 1;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (ys[mid] <= y) lo = mid; else hi = mid;
+      }
+      const f = (y - ys[lo]) / Math.max(ys[hi] - ys[lo], 1e-9);
+      return xs[lo] + (xs[hi] - xs[lo]) * f;
+    },
+  };
 }
 
 // Intersection of line (a1->a2) with line (b1->b2); null if ~parallel.
@@ -541,117 +593,129 @@ function lineIntersect(a1, a2, b1, b2) {
   const dbx = b2[0] - b1[0];
   const dby = b2[1] - b1[1];
   const den = dax * dby - day * dbx;
-  if (Math.abs(den) < 1e-6) return null;
+  if (Math.abs(den) < 1e-9) return null;
   const s = ((b1[0] - a1[0]) * dby - (b1[1] - a1[1]) * dbx) / den;
   return [a1[0] + s * dax, a1[1] + s * day];
 }
 
-// Estimate the horizon (vanishing-point row) by intersecting the two ego
-// boundaries near their far ends -- mirrors find_vanishing_point in
-// lane_detection/visualization/visualize_lanes.py. yFar is the detection-top
-// row. Falls back to just above the detection top if the boundaries are
-// near-parallel or the intersection is implausible.
-function estimateHorizonY(egoLeft, egoRight, yFar) {
+// Horizon row = vanishing point of the far ends of the two ego boundaries.
+function estimateHorizonY(left, right) {
+  const H = overlay.height;
+  const yTop = Math.max(left.yTop, right.yTop);
+  const yMid = yTop + 0.25 * (Math.min(left.yBottom, right.yBottom) - yTop);
   const vp = lineIntersect(
-    bezierPointAt(egoLeft, 0), bezierPointAt(egoLeft, 0.2),
-    bezierPointAt(egoRight, 0), bezierPointAt(egoRight, 0.2)
+    [left.xAt(yTop), yTop], [left.xAt(yMid), yMid],
+    [right.xAt(yTop), yTop], [right.xAt(yMid), yMid]
   );
-  const fallback = yFar - HORIZON_FALLBACK_FRAC * overlay.height;
-  if (!vp) return fallback;
-  const vy = vp[1];
-  // Must sit above the detection top (smaller y) and not off the top of frame.
-  if (vy > yFar - 1 || vy < 0.02 * overlay.height) return fallback;
-  return vy;
+  if (!vp || !(vp[1] > 0.05 * H && vp[1] < yTop - 1)) return yTop - 0.06 * H;
+  return vp[1];
 }
 
-// Core inverse-perspective chevron trail along an arbitrary centerline. On a flat
-// ground plane the image row of a point at forward world-depth Z is y = yH + C/Z.
-// We step Z in equal world increments and project back, so the carets taper,
-// compress, and grow denser toward the horizon like markings painted on the road.
-// Each caret's apex sits a little farther in depth than its arms, so it points
-// up-road and flattens with distance; x is read off `centerAt`, so the trail
-// follows whatever path is passed in (straight lane, or a merge into the next).
-//   centerAt(t) -> [x, y] overlay px along the guidance path (t=1 near, t=0 far)
-//   horizonL/R  -> boundary curves used only to estimate the horizon row
-// Caret size is purely a function of inverse-perspective depth (how far the row
-// sits below the horizon), NOT the detected lane width -- so a noisy width guess
-// can't change the marker size; every caret is the same world-size decal.
-function drawChevronTrail(centerAt, horizonL, horizonR) {
-  // Sampled centerline y over t in [0,1], to invert t from a target screen row.
-  const K = 200;
-  const sampT = [];
-  const sampY = [];
-  for (let k = 0; k <= K; k++) {
-    const t = k / K;
-    sampT.push(t);
-    sampY.push(centerAt(t)[1]);
+// Flat-road camera model from the ego lane: image row y = yH + K/D for a point
+// D metres ahead, and lane width in px = a * (y - yH). Returns null if the lane
+// geometry is degenerate.
+function buildGroundModel(left, right, rightNb) {
+  const W = overlay.width;
+  const rawH = estimateHorizonY(left, right);
+  horizonEma = horizonEma === null ? rawH : HORIZON_EMA * horizonEma + (1 - HORIZON_EMA) * rawH;
+  const yH = horizonEma;
+  const y0 = Math.max(left.yTop, right.yTop);
+  const y1 = Math.min(left.yBottom, right.yBottom);
+  if (y1 - y0 < 8) return null;
+  let num = 0;
+  let den = 0;
+  for (let i = 0; i < 24; i++) {
+    const y = y0 + ((y1 - y0) * i) / 23;
+    const w = right.xAt(y) - left.xAt(y);
+    const dy = y - yH;
+    if (w > 1 && dy > 1) { num += w * dy; den += dy * dy; }
   }
-  const tFromY = (y) => {
-    let best = 0;
-    let bestD = Infinity;
-    for (let k = 0; k < sampY.length; k++) {
-      const d = Math.abs(sampY[k] - y);
-      if (d < bestD) { bestD = d; best = k; }
-    }
-    return sampT[best];
+  if (den <= 0 || num <= 0) return null;
+  const a = num / den;
+  const f = W / 2 / Math.tan((HFOV_DEG * Math.PI) / 360);
+  const K = (f * LANE_WIDTH_M) / a;
+  const center = (y) => 0.5 * (left.xAt(y) + right.xAt(y));
+  const nextCenter = rightNb
+    ? (y) => 0.5 * (right.xAt(y) + rightNb.xAt(y))
+    : (y) => center(y) + a * (y - yH);
+  return {
+    yH, K, yDetectTop: y0,
+    // Ground point -> image: lateral offset in lanes (1 = next lane's centre), D metres ahead.
+    project(lat, D) {
+      const y = yH + K / D;
+      const c0 = center(y);
+      return [c0 + lat * (nextCenter(y) - c0), y];
+    },
   };
+}
 
-  const yNear = centerAt(1)[1]; // near/bottom endpoint
-  const yFar = centerAt(0)[1]; // far/top (detection top)
-  const yH = estimateHorizonY(horizonL, horizonR, yFar);
+function smoothstep01(u) {
+  const v = Math.max(0, Math.min(1, u));
+  return v * v * (3 - 2 * v);
+}
 
-  const C = yNear - yH; // depth constant: y(Z) = yH + C/Z with Z(yNear) = 1
-  if (!(C > 0) || yFar - yH <= 0) return; // degenerate geometry
-  const Zfar = C / (yFar - yH); // world depth at the detection top
+function mergeOffset(D, amount) {
+  return amount * smoothstep01((D - MERGE_START_M) / (MERGE_END_M - MERGE_START_M));
+}
 
-  overlayCtx.lineCap = "round";
+// Chevron outline in a local road frame (u metres right, v metres ahead).
+const CHEVRON_OUTLINE = (() => {
+  const hw = CHEVRON_WIDTH_M / 2;
+  const L = CHEVRON_LENGTH_M;
+  const t = CHEVRON_THICK_M;
+  return [[-hw, 0], [0, L], [hw, 0], [hw, -t], [0, L - t], [-hw, -t]];
+})();
+
+function drawGuidanceTrail(egoLeftCtrl, egoRightCtrl, rightNbCtrl) {
+  const left = makeLaneCurve(egoLeftCtrl);
+  const right = makeLaneCurve(egoRightCtrl);
+  const rightNb = rightNbCtrl ? makeLaneCurve(rightNbCtrl) : null;
+  const gm = buildGroundModel(left, right, rightNb);
+  if (!gm) return;
+  // mergeAmount is already gated on hasRightLaneStable (5-frame hysteresis); if
+  // this one frame misses the neighbour, project() extrapolates it a lane width over.
+  const merge = mergeAmount;
+
+  const dFar = Math.min(TRAIL_FAR_M, (gm.K / Math.max(gm.yDetectTop - gm.yH, 1e-6)) * 1.15);
+  // Distance at the bottom edge of the screen: the trail fades in from there,
+  // so no half-cut chevron sits at the bottom. Chevrons are anchored to the road
+  // at D = k * stride - odometer, so they move only with the vehicle.
+  const dBottom = gm.K / Math.max(overlay.height - gm.yH, 1e-6);
+  const k0 = Math.ceil((dBottom - CHEVRON_LENGTH_M + odometerM) / CHEVRON_STRIDE_M);
+  const polys = [];
+  for (let D = k0 * CHEVRON_STRIDE_M - odometerM; D < dFar; D += CHEVRON_STRIDE_M) {
+    const s = mergeOffset(D, merge);
+    const ds = mergeOffset(D + 0.5, merge) - mergeOffset(D - 0.5, merge);
+    const theta = Math.atan2(ds * LANE_WIDTH_M, 1);
+    const c = Math.cos(theta);
+    const sn = Math.sin(theta);
+    const poly = CHEVRON_OUTLINE.map(([u0, v0]) => {
+      const u = u0 * c + v0 * sn;
+      const v = -u0 * sn + v0 * c;
+      return gm.project(s + u / LANE_WIDTH_M, Math.max(D + v, 0.5));
+    });
+    const nearFade = smoothstep01((D - dBottom) / NEAR_FADE_M);
+    const farFade = 1 - smoothstep01((D - FADE_FAR_START_M) / (dFar - FADE_FAR_START_M));
+    const alpha = nearFade * farFade;
+    if (alpha > 0.01) polys.push([poly, alpha]);
+  }
+
+  const col = COLOR_CRUISE.map((v, i) => Math.round(v + (COLOR_EXIT[i] - v) * mergeAmount));
+  const rgb = col.join(",");
+  overlayCtx.save();
   overlayCtx.lineJoin = "round";
-  for (let i = 0; i < CHEVRON_MAX; i++) {
-    const Z = 1 + i * CHEVRON_WORLD_STEP;
-    if (Z > Zfar) break;
-    const yk = yH + C / Z; // arm row (this chevron's depth)
-    const yApex = yH + C / (Z + CHEVRON_DEPTH_WORLD); // apex sits farther up-road
-
-    const tk = tFromY(yk);
-    const bx = centerAt(tk)[0];
-    const ax = centerAt(tFromY(yApex))[0];
-    // Depth scale = 1 at the nearest row, -> 0 at the horizon. This is the image
-    // size of a fixed world width under perspective (== 1/Z), so the caret is a
-    // constant road decal that shrinks with distance -- no lane-width input.
-    const depthScale = (yk - yH) / (yNear - yH);
-    const half = CHEVRON_HALF_NEAR_FRAC * overlay.width * depthScale;
-
-    const alpha = Math.max(CHEVRON_ALPHA_MIN, (yk - yH) / (yNear - yH));
-    overlayCtx.strokeStyle = `rgba(${CHEVRON_COLOR},${alpha})`;
-    overlayCtx.lineWidth = Math.max(1, half * 0.4);
+  overlayCtx.shadowColor = `rgba(${rgb},0.65)`;
+  overlayCtx.shadowBlur = Math.max(6, overlay.width / 90);
+  for (let i = polys.length - 1; i >= 0; i--) { // far -> near
+    const [poly, alpha] = polys[i];
+    overlayCtx.fillStyle = `rgba(${rgb},${FILL_ALPHA * alpha})`;
     overlayCtx.beginPath();
-    overlayCtx.moveTo(bx + half, yk);
-    overlayCtx.lineTo(ax, yApex);
-    overlayCtx.lineTo(bx - half, yk);
-    overlayCtx.stroke();
+    overlayCtx.moveTo(poly[0][0], poly[0][1]);
+    for (let k = 1; k < poly.length; k++) overlayCtx.lineTo(poly[k][0], poly[k][1]);
+    overlayCtx.closePath();
+    overlayCtx.fill();
   }
-}
-
-// Steady-state guidance: chevron trail straight up the ego lane center.
-function drawForwardArrow(egoLeft, egoRight) {
-  drawChevronTrail((t) => laneCenterPointAt(egoLeft, egoRight, t), egoLeft, egoRight);
-}
-
-// Merge guidance: the same chevron trail, but the centerline eases from the ego
-// lane (near) over to the right-neighbor lane (far), so the carets lead into the
-// exit lane. 0->1 blend as t drops from MERGE_T_START to MERGE_T_END (smoothstep).
-function drawMergeArrow(egoLeft, egoRight, rightNeighbor) {
-  const blend = (t) => {
-    const u = Math.max(0, Math.min(1, (MERGE_T_START - t) / (MERGE_T_START - MERGE_T_END)));
-    return u * u * (3 - 2 * u);
-  };
-  const centerAt = (t) => {
-    const ego = laneCenterPointAt(egoLeft, egoRight, t);
-    const right = laneCenterPointAt(egoRight, rightNeighbor, t);
-    const w = blend(t);
-    return [ego[0] + (right[0] - ego[0]) * w, ego[1] + (right[1] - ego[1]) * w];
-  };
-  drawChevronTrail(centerAt, egoLeft, egoRight);
+  overlayCtx.restore();
 }
 
 // ---------- boot ----------
@@ -662,6 +726,7 @@ function drawMergeArrow(egoLeft, egoRight, rightNeighbor) {
     startGps();
     connectWebSocket();
     startCaptureLoop();
+    requestAnimationFrame(renderLoop);
     setStatus("running");
   } catch (err) {
     setStatus(`error: ${err.message}`);

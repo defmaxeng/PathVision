@@ -8,17 +8,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from lane_detection.training.training_tools.train import TRAIN_WIDTH, TRAIN_HEIGHT
 
-RAW_DATASET_ROOT = "datasets/tusimple/TUSimple/train_set"
-RESIZED_DATASET_ROOT = f"datasets/tusimple/TUSimple/train_set_{TRAIN_WIDTH}x{TRAIN_HEIGHT}"
+# Where the TuSimple download lives. Override with PATHVISION_DATA_ROOT to keep
+# the ~20 GB dataset outside the repo (e.g. off a synced folder).
+DATA_ROOT = os.getenv("PATHVISION_DATA_ROOT", "datasets/tusimple")
+RAW_DATASET_ROOT = os.path.join(DATA_ROOT, "TUSimple", "train_set")
+RESIZED_DATASET_ROOT = os.path.join(DATA_ROOT, "TUSimple", f"train_set_{TRAIN_WIDTH}x{TRAIN_HEIGHT}")
 MERGED_LABELS_PATH = os.path.join(RAW_DATASET_ROOT, "all_labels.jsonl")
 
 
 def resize_dataset():
     if not os.path.exists(MERGED_LABELS_PATH):
-        raise FileNotFoundError(
-            f"{MERGED_LABELS_PATH} not found -- run run_training.py once first "
-            "so it merges the label files, then re-run this script."
-        )
+        from lane_detection.training.run_training import merge_label_files  # lazy: avoids an import cycle
+        merge_label_files()
 
     with open(MERGED_LABELS_PATH) as f:
         lines = f.readlines()

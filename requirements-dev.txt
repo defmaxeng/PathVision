@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest>=7
+ruff>=0.5
+httpx>=0.27
+imageio-ffmpeg>=0.4    # modern ffmpeg for scripts/render_demo.py

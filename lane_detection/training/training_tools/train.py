@@ -7,6 +7,7 @@ import torch
 from torchvision import transforms
 import random
 import numpy as np
+from concurrent.futures import ThreadPoolExecutor
 
 # ImageNet mean/std -- the torchvision resnet18 backbone is pretrained expecting
 # inputs normalized this way (see pytorch_architectures/resnet18.py). Must be
@@ -31,6 +32,9 @@ OUT_COLS = 4
 # pixel coordinates in whatever resolution it's told inference ran at.
 TRAIN_WIDTH = 256
 TRAIN_HEIGHT = 144
+
+# Threads that decode/augment training batches ahead of the GPU.
+LOADER_THREADS = int(os.getenv("PATHVISION_LOADER_THREADS", "8"))
 
 
 def load_tusimple_line(json_line, images_dir, out_rows=OUT_ROWS, out_cols=OUT_COLS, width_scale=1.0):
@@ -562,28 +566,30 @@ def mbgd_rowcls(model, train_lines, optimizer, epochs, images_dir, base_dir,
             epoch_loss = 0.0
             num_batches = 0
             max_grad_norm = 0.0
-            raw_image_path_list = []
-            lanes_label_list = []
+            # Image decode + augmentation is CPU-bound and far slower than the GPU
+            # step, so batches are built ahead of time on a thread pool (OpenCV
+            # releases the GIL) and consumed in order. Last partial batch dropped,
+            # as before.
+            parsed = [load_tusimple_line(jl, images_dir, width_scale=width_scale) for jl in lines]
+            chunks = [parsed[i:i + batch_size]
+                      for i in range(0, len(parsed) - batch_size + 1, batch_size)]
 
-            for json_line in lines:
-                raw_image_path, lanes = load_tusimple_line(json_line, images_dir, width_scale=width_scale)
-                raw_image_path_list.append(raw_image_path)
-                lanes_label_list.append(lanes)
+            def _make(chunk):
+                return _build_batch_rowcls([c[0] for c in chunk], [c[1] for c in chunk],
+                                           preprocess, "cpu", augment, model.num_rows,
+                                           geom_prob=geom_prob, geom_strength=geom_strength)
 
-                if len(raw_image_path_list) >= batch_size:
-                    imgs, lanes_norm, mask = _build_batch_rowcls(
-                        raw_image_path_list, lanes_label_list, preprocess, device,
-                        augment, model.num_rows, geom_prob=geom_prob,
-                        geom_strength=geom_strength)
-                    raw_image_path_list = []
-                    lanes_label_list = []
-
+            with ThreadPoolExecutor(max_workers=LOADER_THREADS) as pool:
+                for imgs, lanes_norm, mask in pool.map(_make, chunks):
+                    imgs = imgs.to(device, non_blocking=True)
+                    lanes_norm = lanes_norm.to(device, non_blocking=True)
+                    mask = mask.to(device, non_blocking=True)
                     optimizer.zero_grad(set_to_none=True)
                     logits = model(imgs)["row_logits"]                       # (B,lanes,rows,G+1)
                     targets = _rowcls_targets(lanes_norm, mask, griding)     # (B,lanes,rows)
                     ce = criterion(logits.reshape(-1, griding + 1), targets.reshape(-1))
                     # Sub-bin localization aux (present rows only).
-                    x_norm, _ = model.decode(logits)
+                    x_norm, _ = model._soft_decode(logits)  # differentiable over all bins
                     denom = mask.sum().clamp(min=1)
                     aux = ((x_norm - lanes_norm).abs() * mask).sum() / denom
                     loss = ce + aux_weight * aux
@@ -727,7 +733,7 @@ def mbgd_bezier(model, train_lines, optimizer, epochs, images_dir, base_dir,
                     logits, ctrl = out["row_logits"], out["bezier"]
                     ce = ce_crit(logits.reshape(-1, griding + 1),
                                  _rowcls_targets(lanes_norm, mask, griding).reshape(-1))
-                    x_norm, _ = model.decode(logits)
+                    x_norm, _ = model._soft_decode(logits)  # differentiable over all bins
                     aux = ((x_norm - lanes_norm).abs() * mask).sum() / mask.sum().clamp(min=1)
                     bz, cnt = bezier_loss(ctrl, lanes_norm, mask, y_norm)
                     loss = ce + aux_weight * aux

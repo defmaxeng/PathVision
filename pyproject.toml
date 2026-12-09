@@ -1,0 +1,16 @@
+[project]
+name = "pathvision"
+version = "0.2.0"
+description = "Real-time highway lane detection and exit guidance, streamed to a phone"
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+# Research-style training code uses short loop names and compact one-liners.
+ignore = ["E402", "E702", "E741"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
